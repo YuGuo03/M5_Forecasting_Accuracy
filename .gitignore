@@ -1,0 +1,20 @@
+# ---------- 数据：体积大，不随代码进仓库 ----------
+data/
+reference/
+
+# ---------- 派生数据与模型产物（可由 notebook 重新生成）----------
+workspace/processed_data/
+workspace/outputs/
+workspace/cache/
+
+# ---------- Python ----------
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.ipynb_checkpoints/
+
+# ---------- 编辑器与临时文件 ----------
+.vscode/
+.tmp/
+*.log
