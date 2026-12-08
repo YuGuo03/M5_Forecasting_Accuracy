@@ -18,3 +18,6 @@ __pycache__/
 .vscode/
 .tmp/
 *.log
+
+# ---------- 工具产物 ----------
+.dsh_acl_recovery/

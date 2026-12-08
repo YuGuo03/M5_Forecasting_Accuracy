@@ -493,3 +493,242 @@ def test_agg_lgbm(
         preds=preds, start_day=start_day, end_day=end_day,
         verbose=verbose,
     )
+
+
+
+# --------------------------------------------------------------------------- #
+# TCN（42 通道 × 393 步）的测试
+# --------------------------------------------------------------------------- #
+HIST_TCN, FUT_TCN = 365, 28
+N_CH_TCN = 42
+HIDDEN_TCN = 64
+DILATIONS_TCN = (1, 2, 4, 8, 16, 32, 64, 128)
+
+
+def _build_tcn_tables(sales, ids, calendar):
+    """预计算 TCN 需要的聚合矩阵、one-hot 与日历通道（与 try_TCN.ipynb 一致）。"""
+    N, T = sales.shape
+
+    store_code = pd.factorize(ids["store_id"].astype(str), sort=True)[0]
+    dept_code = pd.factorize(ids["dept_id"].astype(str), sort=True)[0]
+    cat_code = pd.factorize(ids["cat_id"].astype(str), sort=True)[0]
+    state_code = pd.factorize(ids["state_id"].astype(str), sort=True)[0]
+    ds_code = pd.factorize(ids["store_id"].astype(str) + "|" + ids["dept_id"].astype(str), sort=True)[0]
+    cs_code = pd.factorize(ids["store_id"].astype(str) + "|" + ids["cat_id"].astype(str), sort=True)[0]
+
+    def group_daily(mat, codes, k, chunk=200):
+        order = np.argsort(codes, kind="stable")
+        starts = np.searchsorted(codes[order], np.arange(k))
+        out = np.zeros((k, T), dtype=np.float32)
+        for c0 in range(0, T, chunk):
+            c1 = min(c0 + chunk, T)
+            out[:, c0:c1] = np.add.reduceat(mat[order, c0:c1].astype(np.float32), starts, axis=0)
+        return out
+
+    def one_hot(codes, k):
+        m = np.zeros((len(codes), k), dtype=np.float32)
+        m[np.arange(len(codes)), codes] = 1.0
+        return m
+
+    store_daily = group_daily(sales, store_code, store_code.max() + 1)
+    dept_daily = group_daily(sales, ds_code, ds_code.max() + 1)
+    cat_daily = group_daily(sales, cs_code, cs_code.max() + 1)
+
+    cal = calendar.sort_values("day").reset_index(drop=True)
+    D = len(cal)
+
+    wday_oh = np.zeros((D, 7), dtype=np.float32)
+    wday_oh[np.arange(D), cal["wday"].to_numpy() - 1] = 1.0
+
+    snap = cal[["snap_CA", "snap_TX", "snap_WI"]].to_numpy(np.float32).T
+
+    EVENT = {"Sporting": 0, "Cultural": 1, "National": 2, "Religious": 3}
+    ev = np.zeros((D, 4), dtype=np.float32)
+    for col in ["event_type_1", "event_type_2"]:
+        for name, j in EVENT.items():
+            ev[cal[col].eq(name).to_numpy(), j] = 1.0
+
+    has = (ev.sum(axis=1) > 0).astype(np.float32)
+    prev = np.r_[0.0, has[:-1]]
+    nxt = np.r_[has[1:], 0.0]
+
+    doy = pd.to_datetime(cal["date"]).dt.dayofyear.to_numpy()
+    sin_t = np.sin(2 * np.pi * doy / 365.25).astype(np.float32)
+    cos_t = np.cos(2 * np.pi * doy / 365.25).astype(np.float32)
+
+    cal_indep = np.concatenate([wday_oh, ev, prev[:, None], nxt[:, None]], axis=1).astype(np.float32)
+
+    return {
+        "sales": sales.astype(np.float32),
+        "store_code": store_code, "dept_code": dept_code, "cat_code": cat_code,
+        "state_code": state_code, "ds_code": ds_code, "cs_code": cs_code,
+        "store_daily": store_daily, "dept_daily": dept_daily, "cat_daily": cat_daily,
+        "store_oh": one_hot(store_code, store_code.max() + 1),
+        "dept_oh": one_hot(dept_code, dept_code.max() + 1),
+        "cat_oh": one_hot(cat_code, cat_code.max() + 1),
+        "cal_indep": cal_indep, "snap": snap, "sin_t": sin_t, "cos_t": cos_t,
+    }
+
+
+def _tcn_batch(tb, origin, idx):
+    """构造某一起点下、给定序列子集的 (B, 42, 393) 张量，以及未来 28 天标签。"""
+    seq = HIST_TCN + FUT_TCN
+    days = np.arange(origin - HIST_TCN + 1, origin + FUT_TCN + 1)   # 1-based 天序号
+    cols = days - 1
+    hcols = cols[:HIST_TCN]
+
+    hist = tb["sales"][idx[:, None], hcols]                          # (B, 365)
+    scale = np.maximum(hist.mean(axis=1), 1.0)
+
+    x = np.zeros((len(idx), N_CH_TCN, seq), dtype=np.float32)
+    x[:, 0, :HIST_TCN] = hist / scale[:, None]
+    x[:, 1, :HIST_TCN] = 1.0
+
+    ci = tb["cal_indep"][cols]                                       # (393, 13)
+    x[:, 2:9, :] = ci[None, :, 0:7].transpose(0, 2, 1)
+    x[:, 10:14, :] = ci[None, :, 7:11].transpose(0, 2, 1)
+    x[:, 14:16, :] = ci[None, :, 11:13].transpose(0, 2, 1)
+    x[:, 9, :] = tb["snap"][tb["state_code"][idx][:, None], cols]
+
+    x[:, 16:26, :] = tb["store_oh"][idx][:, :, None]
+    x[:, 26:33, :] = tb["dept_oh"][idx][:, :, None]
+    x[:, 33:36, :] = tb["cat_oh"][idx][:, :, None]
+
+    s_agg = tb["store_daily"][tb["store_code"][idx][:, None], hcols]
+    d_agg = tb["dept_daily"][tb["ds_code"][idx][:, None], hcols]
+    c_agg = tb["cat_daily"][tb["cs_code"][idx][:, None], hcols]
+    x[:, 36, :HIST_TCN] = np.log1p(s_agg)
+    x[:, 37, :HIST_TCN] = np.log1p(d_agg)
+    x[:, 38, :HIST_TCN] = np.log1p(c_agg)
+    x[:, 39, :HIST_TCN] = hist / (d_agg + 1.0)
+
+    x[:, 40, :] = tb["sin_t"][cols]
+    x[:, 41, :] = tb["cos_t"][cols]
+
+    y = tb["sales"][idx[:, None], origin + np.arange(0, FUT_TCN)[None, :]]
+    return x, y.astype(np.float32), scale
+
+
+def _make_tcn_class():
+    """在函数内定义网络，避免 torch 成为模块级依赖（不装 torch 也能 import 本文件）。"""
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+
+    class CausalConv(nn.Module):
+        def __init__(self, cin, cout, kernel=3, dilation=1):
+            super().__init__()
+            self.pad = (kernel - 1) * dilation
+            self.conv = nn.Conv1d(cin, cout, kernel, dilation=dilation)
+
+        def forward(self, x):
+            return self.conv(F.pad(x, (self.pad, 0)))
+
+    class ResBlock(nn.Module):
+        def __init__(self, cin, cout, dilation, kernel=3, dropout=0.1):
+            super().__init__()
+            self.conv1 = CausalConv(cin, cout, kernel, dilation)
+            self.conv2 = CausalConv(cout, cout, kernel, dilation)
+            self.norm1 = nn.BatchNorm1d(cout)
+            self.norm2 = nn.BatchNorm1d(cout)
+            self.drop = nn.Dropout(dropout)
+            self.proj = nn.Conv1d(cin, cout, 1) if cin != cout else nn.Identity()
+
+        def forward(self, x):
+            h = self.drop(F.gelu(self.norm1(self.conv1(x))))
+            h = self.drop(F.gelu(self.norm2(self.conv2(h))))
+            return F.gelu(h + self.proj(x))
+
+    class TCN(nn.Module):
+        def __init__(self, n_ch=N_CH_TCN, hidden=HIDDEN_TCN, dilations=DILATIONS_TCN):
+            super().__init__()
+            self.blocks = nn.ModuleList()
+            cin = n_ch
+            for d in dilations:
+                self.blocks.append(ResBlock(cin, hidden, d))
+                cin = hidden
+            self.head = nn.Conv1d(hidden, 1, 1)
+
+        def forward(self, x, scale):
+            for b in self.blocks:
+                x = b(x)
+            out = self.head(x[:, :, -FUT_TCN:]).squeeze(1)
+            return F.softplus(out) * scale[:, None]
+
+    return TCN
+
+
+def test_tcn(
+    model_path: str | Path,
+    sales_eval_path: str | Path,
+    start_day: int = 1914,
+    end_day: int = 1941,
+    device: str | None = None,
+    batch_size: int = 4096,
+    verbose: bool = True,
+) -> dict:
+    """评估 TCN（42 通道 × 393 步）的官方 WRMSSE。
+
+    严格口径：输入窗口只到预测起点（默认 d_1913），答案只用于评分。
+    TCN 直接输出 28 天，**不需要递归**。
+
+    Parameters
+    ----------
+    model_path : str | Path
+        ``torch.save(model.state_dict())`` 保存的权重。
+    sales_eval_path : str | Path
+        ``sales_train_evaluation.csv`` 路径；同目录需有 calendar.csv、sell_prices.csv。
+    start_day, end_day : int
+        评估窗口，默认 1914–1941；长度必须为 28（模型固定输出 28 天）。
+    device : str | None
+        "cuda" / "cpu"，默认自动选择。
+
+    Returns
+    -------
+    dict
+        ``{"wrmsse": ..., "per_level": {...}, "n_series": 30490}``
+    """
+    import torch
+
+    model_path = Path(model_path)
+    sales_eval_path = Path(sales_eval_path)
+    data_dir = sales_eval_path.parent
+    horizon = end_day - start_day + 1
+    if horizon != FUT_TCN:
+        raise ValueError(f"TCN 固定输出 {FUT_TCN} 天，当前窗口是 {horizon} 天")
+
+    df = pd.read_csv(sales_eval_path)
+    id_cols = ["id", "item_id", "dept_id", "cat_id", "store_id", "state_id"]
+    ids = df[id_cols].reset_index(drop=True)
+    d_cols = [c for c in df.columns if c.startswith("d_")]
+    sales = df[d_cols].to_numpy(dtype=np.int16)
+    n_series = len(ids)
+
+    calendar = pd.read_csv(data_dir / "calendar.csv")
+    calendar = calendar.assign(day=calendar["d"].str.removeprefix("d_").astype(int))
+    prices = pd.read_csv(data_dir / "sell_prices.csv")
+
+    origin = start_day - 1
+    if origin - HIST_TCN + 1 < 1:
+        raise ValueError(f"起点 d_{origin} 之前没有完整的 {HIST_TCN} 天历史")
+
+    tb = _build_tcn_tables(sales, ids, calendar)
+
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+
+    TCN = _make_tcn_class()
+    model = TCN().to(device)
+    model.load_state_dict(torch.load(str(model_path), map_location=device))
+    model.eval()
+
+    preds = np.empty((n_series, FUT_TCN), dtype=np.float32)
+    with torch.no_grad():
+        for k in range(0, n_series, batch_size):
+            idx = np.arange(k, min(k + batch_size, n_series))
+            x, _, scale = _tcn_batch(tb, origin, idx)
+            mu = model(torch.from_numpy(x).to(device), torch.from_numpy(scale).to(device))
+            preds[k:k + len(idx)] = mu.cpu().numpy()
+
+    preds = np.clip(preds, 0, None)
+    return _score(sales, ids, calendar, prices, preds.T, start_day, end_day, verbose=verbose)
