@@ -6,26 +6,28 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from ...evaluation.wrmsse import (
-    LEVELS, M5_HORIZON as H, _aggregate, _codes, _naive_scale,
-    _window_revenue, score as score_wrmsse,
-)
+from ...artifacts import lightgbm_logger
+from ...evaluation.wrmsse import M5_HORIZON as H, prepare_score, score as score_wrmsse
 
 
 CATEGORIES = ["state_id", "store_id", "cat_id", "dept_id"]
 
 
 class Panel:
-    def __init__(self, root):
+    def __init__(self, root, *, ids=None, sales=None):
         self.root = Path(root)
-        folder = self.root / "workspace" / "processed_data"
-        self.ids = pd.read_csv(folder / "ids.csv")
-        self.sales = np.load(folder / "sales_wide.npy", mmap_mode="r")
+        if ids is None and sales is None:
+            folder = self.root / "workspace" / "processed_data"
+            ids = pd.read_csv(folder / "ids.csv")
+            sales = np.load(folder / "sales_wide.npy", mmap_mode="r")
+        elif ids is None or sales is None:
+            raise ValueError("ids 和 sales 需要一起提供")
+        self.ids, self.sales = ids, sales
         self.n, self.end = self.sales.shape
         self.cal = pd.read_csv(self.root / "data/calendar.csv")
         self.cal["day"] = self.cal.d.str[2:].astype(int)
         assert np.array_equal(self.cal.day, np.arange(1, len(self.cal) + 1))
-        assert self.end == 1913 and self.n == len(self.ids) == 30490
+        assert self.end in (1913, 1941) and self.n == len(self.ids) == 30490
         self.codes = {c: pd.factorize(self.ids[c], sort=True)[0]
                       for c in CATEGORIES + ["item_id"]}
         self.codes["dept_store"] = self.codes["store_id"] * 7 + self.codes["dept_id"]
@@ -86,7 +88,11 @@ class Panel:
         state = self.codes["state_id"][idx]
         f["snap"] = self.snap[state, day]
         f["snap_prev"] = self.snap[state, day-1]
-        f["snap_next"] = self.snap[state, day+1]
+        # 日历最后一天没有下一日 SNAP；按缺失值处理，而不是越界。
+        has_next = day + 1 < self.snap.shape[1]
+        snap_next = np.full(len(day), np.nan, dtype=np.float32)
+        snap_next[has_next] = self.snap[state[has_next], day[has_next] + 1]
+        f["snap_next"] = snap_next
 
         # 同星期统计按起点对齐。t-28 到 t-56 全部可观测。
         for k in (28, 35, 42, 56, 364):
@@ -140,9 +146,9 @@ class Panel:
         return x, list(f), base[idx], idx, day
 
     def training(self, end, blocks, per_day, seed):
-        """训练标签取自 validation 销量文件，最晚目标日为 end。"""
-        if end > self.end:
-            raise ValueError("训练越过 d_1913")
+        """按 28 天分块抽样，最晚训练标签为 end。"""
+        if blocks < 1 or end > self.end or end - blocks * H < 420:
+            raise ValueError("直接模型训练窗口超出可用销量历史")
         step = H * per_day
         y = np.empty(blocks * step, dtype=np.float32)
         scales = np.empty_like(y)
@@ -158,7 +164,7 @@ class Panel:
     def score(self, origin, pred, verbose=False):
         if origin + H <= self.end:
             sales = self.sales
-        elif origin == self.end:
+        elif origin == self.end == 1913:
             # 只有最终模型与预测固定后才读取这 28 天的真实值。
             days = [f"d_{d}" for d in range(origin+1, origin+H+1)]
             keys = ["store_id", "item_id"]
@@ -173,14 +179,17 @@ class Panel:
         return score_wrmsse(sales, self.ids, self.cal, prices, pred, origin+1, origin+H, verbose)
 
 
-def fit(train, config, rounds):
+def fit(train, config, rounds, logger=None, *, categories=CATEGORIES):
     x, names, y, scale = train
     params = config["params"]
     # 对 y / scale 建模时，用 scale^(2-p) 维持原销量尺度的 Tweedie 损失。
     normalized = config["normalize"]
     weight = scale ** (2 - params["tweedie_variance_power"]) if normalized else None
     data = lgb.Dataset(x, label=y / scale if normalized else y, weight=weight,
-                       feature_name=names, categorical_feature=CATEGORIES)
+                       feature_name=names, categorical_feature=categories)
+    if logger is not None:
+        return lgb.train({**params, "metric": "tweedie"}, data, num_boost_round=rounds,
+                         valid_sets=[data], valid_names=["train"], callbacks=[logger])
     return lgb.train(params, data, num_boost_round=rounds)
 
 
@@ -195,39 +204,20 @@ def forecast(model, block, config, rounds=None):
 
 
 def validation_metric(panel, origin):
-    """同一折复用 12 层的历史分母和权重。最终验收仍走 wrmsse.score。"""
+    """同一折复用官方评分器；留出集不能参与选参。"""
     if origin + H > panel.end:
         raise ValueError("测试集不能参与选参")
     weeks = panel.cal.wm_yr_wk.iloc[origin-H:origin]
     prices = panel.prices.loc[panel.prices.wm_yr_wk.isin(weeks)]
-    rev = _window_revenue(panel.sales, panel.ids, panel.cal, prices, origin-H+1, origin)
-    levels = []
-    for _, keys in LEVELS:
-        codes, n, _ = _codes(panel.ids, keys)
-        agg = _aggregate(panel.sales[:, :origin], codes, n)
-        scale = _naive_scale(agg)
-        del agg
-        weights = np.bincount(codes, weights=rev, minlength=n)
-        if weights.sum() <= 0 or np.any((weights > 0) & (scale <= 0)):
-            raise ValueError("无有效的 WRMSSE 分母或权重")
-        active = weights > 0
-        levels.append((codes, n, active, weights[active]/weights.sum()/np.sqrt(scale[active])))
-    actual = panel.sales[:, origin:origin+H]
-
-    def metric(pred):
-        err = pred.T - actual
-        scores = []
-        for codes, n, active, w in levels:
-            diff = _aggregate(err, codes, n)[active]
-            scores.append(w @ np.sqrt(np.mean(diff**2, axis=1)))
-        return float(np.mean(scores))
-    return metric
+    evaluate = prepare_score(panel.sales, panel.ids, panel.cal, prices, origin + 1, origin + H)
+    return lambda pred: evaluate(pred)["wrmsse"]
 
 
-def cross_validate(panel, origins, configs, rounds, sample, out, filename="cv_scores.csv"):
-    """前缀窗口共享样本特征。第 k 折仅把标签日 <= origin 的行传给模型。"""
+def cross_validate(panel, origins, configs, rounds, sample, out, filename="cv_scores.csv", last_fold=None):
+    """每折仅用标签日 <= origin 的行；可缓存最后一折预测，供选定配置导出。"""
     import time
 
+    out = Path(out)
     origins = sorted(origins)
     if np.any(np.diff(origins) != H) or origins[-1] + H > panel.end:
         raise ValueError("需要连续的 28 天历史验证窗")
@@ -242,15 +232,19 @@ def cross_validate(panel, origins, configs, rounds, sample, out, filename="cv_sc
         valid = panel.block(origin)
         print(f"d_{origin} 训练 {stop:,} 行，验证 {len(valid[0]):,} 行", flush=True)
         for name, config in configs.items():
-            model = fit(fold, config, max(rounds))
+            started = time.monotonic()
+            logger = lightgbm_logger(out / "training_log.csv", phase=Path(filename).stem,
+                                     origin=origin, model=name)
+            model = fit(fold, config, max(rounds), logger=logger)
+            fit_seconds = round(time.monotonic() - started, 3)
             for r in rounds:
                 pred = forecast(model, valid, config, r)
                 value = score(pred)
                 if not np.isfinite(value):
                     raise ValueError("验证分数无效")
-                if not records:
-                    np.testing.assert_allclose(value, panel.score(origin, pred)["wrmsse"], atol=1e-10)
-                records.append(dict(origin=origin, model=name, rounds=r, wrmsse=value))
+                if last_fold is not None and origin == origins[-1]:
+                    last_fold[(name, r)] = pred
+                records.append(dict(origin=origin, model=name, rounds=r, wrmsse=value, fit_seconds=fit_seconds))
                 print(f"  {name:12} {r:3}  WRMSSE {value:.6f}  {time.monotonic()-tic:.0f}s",
                       flush=True)
                 pd.DataFrame(records).to_csv(out / filename, index=False)

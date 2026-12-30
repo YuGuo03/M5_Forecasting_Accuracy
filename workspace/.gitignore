@@ -1,0 +1,7 @@
+# 只发布文档使用的两张图，其他实验产物仍保留在本地。
+!/outputs/
+/outputs/*
+!/outputs/figures/
+/outputs/figures/*
+!/outputs/figures/daily-sales.png
+!/outputs/figures/sales-features.png

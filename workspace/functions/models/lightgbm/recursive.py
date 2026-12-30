@@ -3,9 +3,10 @@
 import numpy as np
 import pandas as pd
 
-from ...pre_process import build_features
+from ...pre_process import FEATURE_NAMES, MIN_HISTORY_DAYS, build_features
 
 AGG_NAMES = ["store_28", "dept_store_28", "cat_store_28", "share_in_dept"]
+CALENDAR_NAMES = ["month", "day_of_month", "is_month_start_end"]
 
 
 def calendar_features(cal, days):
@@ -41,7 +42,42 @@ def agg_block(hist, codes):
     return np.column_stack([store_f, dept_f, cat_f, share]).astype(np.float32)
 
 
-def rollout(model, history, ids, calendar, horizon=28):
+def _add_features(x, history, extra_calendar, codes):
+    if extra_calendar is not None:
+        return np.hstack([x, np.broadcast_to(extra_calendar, (len(x), len(CALENDAR_NAMES)))])
+    if codes is not None:
+        return np.hstack([x, agg_block(history, codes)])
+    return x
+
+
+def daily_features(day, history, ids, calendar, *, extra_calendar=None, codes=None):
+    """用目标日前的销量构造当天输入，销量可以是实际值或递归预测值。"""
+    base, _, _ = build_features(day, history, ids, calendar, with_label=False)
+    return _add_features(base, history, extra_calendar, codes)
+
+
+def training_matrix(sales, ids, calendar, width, end, days):
+    """按天构建训练表，最后一个标签日为 end。"""
+    start = end - days + 1
+    if width not in (11, 14, 15) or days < 1 or start <= MIN_HISTORY_DAYS or end > sales.shape[1]:
+        raise ValueError("递归训练特征或销量窗口无效")
+    names = list(FEATURE_NAMES)
+    if width == 14:
+        names += CALENDAR_NAMES
+    elif width == 15:
+        names += AGG_NAMES
+    dates = calendar_features(calendar, range(start, end + 1)) if width == 14 else None
+    codes = group_codes(ids) if width == 15 else None
+    n = len(ids)
+    features = np.empty((n * days, width), dtype=np.float32)
+    for i, day in enumerate(range(start, end + 1)):
+        features[i*n:(i+1)*n] = daily_features(day, sales[:, :day-1], ids, calendar,
+                                                extra_calendar=None if dates is None else dates[i], codes=codes)
+    labels = sales[:, start-1:end].T.reshape(-1)
+    return features, labels, names
+
+
+def rollout(model, history, ids, calendar, horizon=28, *, rounds=None, num_threads=None):
     """已知历史宽度即起点。根据模型列数选择 11、14 或 15 特征，按天写回。"""
     n = len(ids)
     origin = history.shape[1]
@@ -52,12 +88,13 @@ def rollout(model, history, ids, calendar, horizon=28):
     if width not in (11, 14, 15):
         raise ValueError(f"递归模型不支持 {width} 个特征")
     codes = group_codes(ids) if width == 15 else None
+    dates = calendar_features(calendar, range(origin + 1, origin + horizon + 1)) if width == 14 else None
+    options = {} if num_threads is None else {"num_threads": num_threads}
+    if rounds is not None:
+        options["num_iteration"] = rounds
     for j in range(origin, origin + horizon):
         hist = known[:, :j]
-        x, _, _ = build_features(j + 1, hist, ids, calendar, with_label=False)
-        if width == 14:
-            x = np.hstack([x, np.repeat(calendar_features(calendar, [j+1]), n, axis=0)])
-        elif width == 15:
-            x = np.hstack([x, agg_block(hist, codes)])
-        known[:, j] = np.clip(model.predict(x), 0, None)
+        x = daily_features(j + 1, hist, ids, calendar,
+                           extra_calendar=None if dates is None else dates[j-origin], codes=codes)
+        known[:, j] = np.clip(model.predict(x, **options), 0, None)
     return known[:, origin:].T.copy()

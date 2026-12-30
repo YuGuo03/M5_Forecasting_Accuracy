@@ -147,64 +147,63 @@ def _window_revenue(
     return revenue
 
 
-def score(
+def prepare_score(
     sales: np.ndarray,
     ids: pd.DataFrame,
     calendar: pd.DataFrame,
     prices: pd.DataFrame,
-    preds: np.ndarray,
     start_day: int,
     end_day: int,
-    verbose: bool = True,
-) -> dict:
-    """给定 (28, n_series) 的预测，按 M5 定义评分，保留原始预测值。"""
+):
+    """预计算一个窗口的历史尺度与权重，供不同模型或轮次复用。"""
     _check_window(start_day, end_day, sales.shape[1])
     horizon = end_day - start_day + 1
-    if sales.shape[0] != len(ids) or preds.shape != (horizon, len(ids)):
-        raise ValueError(f"销量、身份表或预测维度不匹配，预测应为 ({horizon}, {len(ids)})")
-    if not np.isfinite(preds).all():
-        raise ValueError("预测值包含 NaN 或无穷大")
-    preds = preds.T
+    n_series = len(ids)
+    if sales.shape[0] != n_series:
+        raise ValueError("销量与身份表维度不匹配")
     origin = start_day - 1
     history = sales[:, :origin]
-    actual = sales[:, origin:end_day]
+    actual = sales[:, origin:end_day].astype(np.float64)
     weight_start = origin - M5_HORIZON + 1
     revenue = _window_revenue(history, ids, calendar, prices, weight_start, origin)
     if revenue.sum() <= 0:
         raise ValueError("过去 28 天总销售额为零，无法归一化 M5 权重")
 
-    per_level: dict[str, float] = {}
-    total = 0.0
-
+    levels = []
     for name, keys in LEVELS:
         codes, n_groups, _ = _codes(ids, keys)
-
-        # 聚合历史 / 真实值 / 预测值 / 销售额（全部按同一组编号聚合）
         scale = _naive_scale(_aggregate(history, codes, n_groups))
-        agg_actual = _aggregate(actual, codes, n_groups)           # (n_groups, H)
-        agg_pred = _aggregate(preds, codes, n_groups)              # (n_groups, H)
         agg_rev = np.bincount(codes, weights=revenue, minlength=n_groups)
-
-        # 零权重序列不参与计算。正权重序列的分母无定义时，不能把误差算成 0。
         active = agg_rev > 0
         if np.any(active & ((scale <= 0) | ~np.isfinite(scale))):
             raise ValueError(f"{name} 层存在正权重但历史差分均方为零或无效的序列")
-        mse = ((agg_actual[active] - agg_pred[active]) ** 2).mean(axis=1)
-        rmsse = np.sqrt(mse / scale[active])
-        w = agg_rev[active] / agg_rev.sum()
-        level_score = float(np.dot(w, rmsse))
+        levels.append((name, codes, n_groups, active, scale[active], agg_rev[active] / agg_rev.sum()))
 
-        per_level[name] = level_score
-        total += level_score
+    def evaluate(preds, verbose=False):
+        preds = np.asarray(preds)
+        if preds.shape != (horizon, n_series):
+            raise ValueError(f"预测维度不匹配，预测应为 ({horizon}, {n_series})")
+        if not np.isfinite(preds).all():
+            raise ValueError("预测值包含 NaN 或无穷大")
+        # 先聚合误差再平方等价于「分别聚合销量后相减」。
+        error = actual - preds.T
+        per_level = {}
+        for name, codes, n_groups, active, scale, weights in levels:
+            agg_error = _aggregate(error, codes, n_groups)[active]
+            per_level[name] = float(weights @ np.sqrt(np.mean(agg_error**2, axis=1) / scale))
+        total = sum(per_level.values()) / len(LEVELS)
+        if verbose:
+            print(f"评估窗口 d_{start_day} … d_{end_day}（{horizon} 天，{n_series:,} 条序列）")
+            print(f"销售额权重窗口 d_{weight_start} … d_{origin}")
+            print(f"{'WRMSSE':<16}{total:.5f}\n")
+            print(f"{'层级':<16}{'分数':>10}")
+            for name, value in per_level.items():
+                print(f"{name:<16}{value:>10.5f}")
+        return {"wrmsse": total, "per_level": per_level, "n_series": n_series}
 
-    total /= len(LEVELS)                                        # 每层 1/12
+    return evaluate
 
-    if verbose:
-        print(f"评估窗口 d_{start_day} … d_{end_day}（{horizon} 天，{len(ids):,} 条序列）")
-        print(f"销售额权重窗口 d_{weight_start} … d_{origin}")
-        print(f"{'WRMSSE':<16}{total:.5f}\n")
-        print(f"{'层级':<16}{'分数':>10}")
-        for name, score in per_level.items():
-            print(f"{name:<16}{score:>10.5f}")
 
-    return {"wrmsse": total, "per_level": per_level, "n_series": len(ids)}
+def score(sales, ids, calendar, prices, preds, start_day, end_day, verbose=True):
+    """按 M5 定义对 (28, n_series) 预测评分。"""
+    return prepare_score(sales, ids, calendar, prices, start_day, end_day)(preds, verbose)

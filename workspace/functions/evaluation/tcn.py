@@ -1,23 +1,30 @@
-"""统一加载 TCN 检查点，对任意 28 天窗口评估。"""
+"""训练验证和最终测试共用的 TCN 推理。"""
 
+import json
 from pathlib import Path
 
 import numpy as np
 
-from ..models.tcn.features import HIST, FUT, make_batch, build_tables
-from ..pre_process.loaders import load_evaluation
-from .wrmsse import _check_window, score
+from ..models.tcn.features import HIST, FUT, make_batch
 
 
 def predict(model_path, tables, origin, device=None, batch_size=4096):
     import torch
     from ..models.tcn.network import TCN
 
+    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    config_path = Path(model_path).parent / "config.json"
+    network = json.loads(config_path.read_text(encoding="utf-8")).get("network", {}) if config_path.is_file() else {}
+    model = TCN(**network).to(device)
+    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
+    return predict_model(model, tables, origin, device, batch_size)
+
+
+def predict_model(model, tables, origin, device, batch_size):
+    import torch
+
     if origin < HIST or origin > tables["sales"].shape[1]:
         raise ValueError(f"d_{origin} 缺少所需的 {HIST} 天历史")
-    device = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    model = TCN().to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
     model.eval()
     pred = np.empty((FUT, len(tables["sales"])), dtype=np.float32)
     with torch.no_grad():
@@ -28,13 +35,3 @@ def predict(model_path, tables, origin, device=None, batch_size=4096):
             mu = model(torch.from_numpy(x).to(device), torch.from_numpy(scale).to(device))
             pred[:, idx] = mu.cpu().numpy().T
     return np.clip(pred, 0, None)
-
-
-def test_tcn(model_path: str | Path, sales_eval_path: str | Path, start_day=1914,
-             end_day=1941, device=None, batch_size=4096, verbose=True):
-    ids, sales, cal, prices = load_evaluation(sales_eval_path)
-    _check_window(start_day, end_day, sales.shape[1])
-    origin = start_day - 1
-    tables = build_tables(sales[:, :origin], ids, cal)
-    pred = predict(model_path, tables, origin, device, batch_size)
-    return score(sales, ids, cal, prices, pred, start_day, end_day, verbose)

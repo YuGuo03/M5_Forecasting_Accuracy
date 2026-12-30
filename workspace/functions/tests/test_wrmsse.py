@@ -57,6 +57,12 @@ class TestWRMSSE(unittest.TestCase):
         self.preds = self.sales[:, 31:].T
         self.assertEqual(self.score()["wrmsse"], 0.0)
 
+    def test_repeated_scoring_reuses_prepared_history(self):
+        evaluate = m5.prepare_score(self.sales, self.ids, self.cal, self.prices, 32, 59)
+        self.assertEqual(evaluate(self.preds), self.score())
+        self.assertEqual(evaluate(self.sales[:, 31:].T)["wrmsse"], 0.0)
+        np.testing.assert_allclose(evaluate(self.preds)["wrmsse"], (9 * 0.5 + 3 * 1.75) / 12)
+
     def test_missing_price_for_sales(self):
         self.prices = self.prices[self.prices.wm_yr_wk != 4]
         with self.assertRaisesRegex(ValueError, "售价"):
